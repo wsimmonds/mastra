@@ -646,6 +646,7 @@ export class RedisStreamsPubSub extends PubSub implements LeaseProvider {
   #pendingSubscribes: Map<string, Promise<void>> = new Map();
   #cbIds: WeakMap<EventCallback, string> = new WeakMap();
   #pendingPublishes: Set<Promise<unknown>> = new Set();
+  #pendingNackBackoffs: Set<() => void> = new Set();
   // `localOnly` publishes bypass Redis entirely so values carrying live
   // methods (e.g. `MastraModelOutput` returned from an evented agent run via
   // `workflows-finish`) survive intact. Mirrors the same contract honored by
@@ -1288,6 +1289,7 @@ export class RedisStreamsPubSub extends PubSub implements LeaseProvider {
       loop: undefined,
       reclaimTimer: undefined,
       inFlight: new Map(),
+      pendingNackBackoffs: new Set(),
     };
   }
 
@@ -1480,6 +1482,10 @@ export class RedisStreamsPubSub extends PubSub implements LeaseProvider {
 
     // Clearing the timer prevents future claims, but an issued claim still owns work.
     await sub.reclaimLoop;
+
+    // Cancel any remaining nack backoff delay only AFTER the reader loop has
+    // stopped so this stopping consumer does not read back its own retry.
+    for (const skipBackoff of [...sub.pendingNackBackoffs]) skipBackoff();
 
     // For fan-out, drop the private group entirely so the stream can be reclaimed.
     if (!sub.isGrouped) {
@@ -1752,6 +1758,9 @@ export class RedisStreamsPubSub extends PubSub implements LeaseProvider {
     // workflow's terminal event is often the last thing written before
     // shutdown; quitting the writer under it would drop the event and reject
     // the caller with a ClosingError.
+    // Readers are now stopped; skip any remaining nack backoff timers before
+    // flushing the writer so republished retries reach Redis for sibling workers.
+    for (const skipBackoff of [...this.#pendingNackBackoffs]) skipBackoff();
     await this.flush();
 
     this.#writerReleased = true;
@@ -1954,41 +1963,46 @@ export class RedisStreamsPubSub extends PubSub implements LeaseProvider {
         }
         return;
       }
-      if (sub.uncappedEventTypes?.includes(event.type)) {
-        const delay = Math.min(1_000, 50 * 2 ** Math.min(attempt - 1, 5));
-        await new Promise<void>(resolve => setTimeout(resolve, delay * (0.75 + Math.random() * 0.25)));
-      }
-      // One script republishes with the incremented deliveryAttempt, refreshes
-      // the TTL and acks the original, and only while this consumer holds it:
-      // after a sibling's reclaim a late nack must neither add a second copy
-      // nor ack the sibling's entry. If it fails, the original stays pending
-      // so the reclaim loop (or another consumer) picks it up on a future tick.
-      // `attempt` already includes takeovers of this entry (see
-      // #deliverMessage), so the new entry's payload carries them even though
-      // its Redis delivery counter starts over.
-      const next: Event = {
-        ...event,
-        deliveryAttempt: attempt + 1,
-      };
-      try {
-        await this.#settle(sub, streamId, JSON.stringify(next));
-      } catch (err) {
-        this.#logger?.warn?.('redis-streams: nack republish failed; leaving original pending for reclaim', {
-          topic: sub.topic,
-          eventId: event.id,
-          err: err instanceof Error ? err.message : err,
-        });
-        // Allow this entry to be redelivered: reset settled so the next
-        // delivery attempt (via reclaim) can ack/nack it again. The entry
-        // is intentionally left pending, so clear the in-flight guard now to
-        // make it eligible for a future reclaim.
-        settled = false;
+      const work = (async () => {
+        await this.#waitForNackBackoff(sub, attempt);
+        // One script republishes with the incremented deliveryAttempt, refreshes
+        // the TTL and acks the original, and only while this consumer holds it:
+        // after a sibling's reclaim a late nack must neither add a second copy
+        // nor ack the sibling's entry. If it fails, the original stays pending
+        // so the reclaim loop (or another consumer) picks it up on a future tick.
+        // `attempt` already includes takeovers of this entry (see
+        // #deliverMessage), so the new entry's payload carries them even though
+        // its Redis delivery counter starts over.
+        const next: Event = {
+          ...event,
+          deliveryAttempt: attempt + 1,
+        };
+        try {
+          await this.#settle(sub, streamId, JSON.stringify(next));
+        } catch (err) {
+          this.#logger?.warn?.('redis-streams: nack republish failed; leaving original pending for reclaim', {
+            topic: sub.topic,
+            eventId: event.id,
+            err: err instanceof Error ? err.message : err,
+          });
+          // Allow this entry to be redelivered: reset settled so the next
+          // delivery attempt (via reclaim) can ack/nack it again. The entry
+          // is intentionally left pending, so clear the in-flight guard now to
+          // make it eligible for a future reclaim.
+          settled = false;
+          sub.inFlight.delete(streamId);
+          return;
+        }
+        // Cleared only after settlement — see ack() for the reclaim-window
+        // rationale.
         sub.inFlight.delete(streamId);
-        return;
+      })();
+      this.#pendingPublishes.add(work);
+      try {
+        await work;
+      } finally {
+        this.#pendingPublishes.delete(work);
       }
-      // Cleared only after settlement — see ack() for the reclaim-window
-      // rationale.
-      sub.inFlight.delete(streamId);
     };
 
     // Timeout-driven nack, used by #expireInFlight. Like `nack` above, the
@@ -2196,6 +2210,22 @@ export class RedisStreamsPubSub extends PubSub implements LeaseProvider {
     );
   }
 
+  async #waitForNackBackoff(sub: Subscription, attempt: number): Promise<void> {
+    if (sub.stopped || this.#closed) return;
+    const delay = Math.min(1_000, 50 * 2 ** Math.min(attempt - 1, 5)) * (0.75 + Math.random() * 0.25);
+    await new Promise<void>(resolve => {
+      const skipBackoff = () => {
+        clearTimeout(timer);
+        sub.pendingNackBackoffs.delete(skipBackoff);
+        this.#pendingNackBackoffs.delete(skipBackoff);
+        resolve();
+      };
+      const timer = setTimeout(skipBackoff, delay);
+      sub.pendingNackBackoffs.add(skipBackoff);
+      this.#pendingNackBackoffs.add(skipBackoff);
+    });
+  }
+
   #deliverLocal(topic: string, event: Event): void {
     const callbacks = this.#localCallbacks.get(topic);
     if (!callbacks || callbacks.size === 0) return;
@@ -2305,4 +2335,5 @@ interface Subscription {
   // message whose original delivery is still in flight (self-redelivery).
   // `expire` is the timeout path's atomic nack-if-still-owned.
   inFlight: Map<string, { since: number; expire: () => Promise<void> }>;
+  pendingNackBackoffs: Set<() => void>;
 }
